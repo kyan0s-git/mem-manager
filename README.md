@@ -70,7 +70,18 @@ Two native memory managers, one per OS, built on the same measured policy engine
 
 ## Install and run
 
-Download from the **[Releases](https://github.com/kyan0s-git/mem-manager/releases)** page. Each
+From this folder:
+
+| | Mac (needs Xcode) | Windows |
+| --- | --- | --- |
+| Install | `sh setup.sh` | `powershell -ExecutionPolicy Bypass -File setup.ps1` |
+| Upgrade | `sh upgrade.sh` | `powershell -ExecutionPolicy Bypass -File upgrade.ps1` |
+
+Setup builds MemManager, runs its self-test, installs it and then deletes the build files. On
+Windows it asks for permission once and, the first time, registers the logon task described below.
+Rust is used if you have it; otherwise it downloads a copy and deletes that too. Upgrading does nothing when there is nothing new; `--check` (`-Check`) only looks.
+
+Or use a ready-made version. Download from the **[Releases](https://github.com/kyan0s-git/mem-manager/releases)** page. Each
 asset has a `.sha256` file next to it.
 
 | OS | Recommended | Alternative |
