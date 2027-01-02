@@ -186,27 +186,45 @@ impl Lab {
         make_file(&bulk, 5 * GIB);
         let _ballast = self.ballast(3 * GIB);
         for rep in 0..3 {
-            for prio in [5u32, 2] {
+            for arm in ["stock", "low", "cap", "low+cap"] {
                 purge();
                 let mut user = Kid::new();
                 user.run(&format!("read {}", hot.display()));
                 let warm = user.run(&format!("read {}", hot.display()));
                 let mut copier = Kid::new();
-                wa::set_memory_priority(copier.pid(), prio);
-                let scan = copier.run(&format!("read {}", bulk.display()));
-                let l = lists();
+                if arm.contains("low") {
+                    wa::set_memory_priority(copier.pid(), 2);
+                }
+                if arm.contains("cap") {
+                    wa::set_file_cache_cap(Some(256 << 20));
+                }
+                let pid = copier.pid();
+                let (scan, trace) = std::thread::scope(|sc| {
+                    let bulk = &bulk;
+                    let t = sc.spawn(move || copier.run(&format!("read {}", bulk.display())));
+                    let mut trace = Vec::new();
+                    while !t.is_finished() {
+                        nap(1500);
+                        let r = SysSampler::new().sample(now_ms()).unwrap_or_default();
+                        trace.push(format!("cachews {} {}", r.system_cache / MIB, lists()));
+                    }
+                    (t.join().unwrap_or(-1.0), trace)
+                });
+                if arm.contains("cap") {
+                    wa::set_file_cache_cap(None);
+                }
                 let after = user.run(&format!("read {}", hot.display()));
-                let arm = if prio == 5 { "stock" } else { "shield" };
                 self.note(
                     "scan",
                     arm,
                     &[
                         ("rep", rep as f64),
+                        ("pid", pid as f64),
                         ("warm_ms", warm),
                         ("reread_ms", after),
                         ("bulk_ms", scan),
                     ],
-                    &l,
+                    &trace.join(" | "),
                 );
             }
         }
@@ -340,7 +358,7 @@ impl Lab {
         nap(500);
         let hot = (0..3).map(|_| run()).fold(f64::MAX, f64::min);
         for rep in 0..4 {
-            for arm in ["cold", "readfile", "profile", "profile-low"] {
+            for arm in ["cold", "readfile", "profile", "profile+data"] {
                 purge();
                 let t = Instant::now();
                 match arm {
@@ -354,11 +372,17 @@ impl Lab {
                             warm::warm_file(p);
                         }
                     }
-                    "profile-low" => wa::background(|| {
+                    "profile+data" => {
                         for p in &prof {
                             warm::warm_file(p);
+                            if p.image {
+                                warm::warm_file(&warm::FileProfile {
+                                    image: false,
+                                    ..p.clone()
+                                });
+                            }
                         }
-                    }),
+                    }
                     _ => {}
                 }
                 let w = t.elapsed().as_secs_f64() * 1000.0;

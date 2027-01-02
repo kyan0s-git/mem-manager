@@ -15,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        experiment: [launch, swapin, scan, burst, hog]
+        experiment: [launch, scan]
+        sysmain: ['off', 'on']
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +24,19 @@ jobs:
       - run: cargo build --manifest-path windows/Cargo.toml --release
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
+      - name: Turn on what desktop Windows has on (servers ship with it off)
+        if: matrix.sysmain == 'on'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $k = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters'
+          Set-ItemProperty $k EnablePrefetcher 3 -Type DWord
+          Set-ItemProperty $k EnableSuperfetch 3 -Type DWord
+          Set-Service SysMain -StartupType Automatic
+          Start-Service SysMain
+          foreach ($f in 'ApplicationLaunchPrefetching','MemoryCompression','ApplicationPreLaunch') {
+            try { $a = @{$f = $true}; Enable-MMAgent @a } catch { "$f : $_" }
+          }
       - name: Machine
         shell: pwsh
         continue-on-error: true
@@ -40,5 +54,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lab-${{ matrix.experiment }}
+          name: lab-${{ matrix.experiment }}-${{ matrix.sysmain }}
           path: lab.json
