@@ -46,6 +46,7 @@ pub enum Hit {
     Swatch(u8),
     Tier(u8),
     GameMode,
+    Learn,
     Notify(u8),
     Translucent,
     TaskButton,
@@ -552,6 +553,7 @@ impl Popup {
             Hit::Swatch(i) => Some(UiAction::PickColor(i)),
             Hit::Tier(i) => self.changed(|c| c.auto_tiers[i as usize] = !c.auto_tiers[i as usize]),
             Hit::GameMode => self.changed(|c| c.game_mode = !c.game_mode),
+            Hit::Learn => self.changed(|c| c.learn = !c.learn),
             Hit::Notify(i) => self.changed(|c| match i {
                 0 => c.notify_leaks = !c.notify_leaks,
                 1 => c.notify_warnings = !c.notify_warnings,
@@ -1317,7 +1319,8 @@ impl Popup {
             _ => None,
         };
         let hits = values::cache_line(snap.cache_hits, snap.disk_reads, snap.hits_window_ms);
-        for line in [room, hits].into_iter().flatten() {
+        let prep = values::prepared_line(snap.prepared);
+        for line in [room, hits, prep].into_iter().flatten() {
             y += g.text_wrapped(&line, Rect::new(PAD, y, w, 40.0), Font::Caption, p.text2) + 4.0;
         }
         y += 6.0;
@@ -1326,7 +1329,7 @@ impl Popup {
 
         if snap.activity.is_empty() {
             y += g.text_wrapped(
-                "Nothing yet. MemManager only steps in when memory gets tight, and every step it takes shows up here with the reason and its measured effect.",
+                "Nothing yet. MemManager prepares apps it expects you to open and steps in when memory gets tight. Every step it takes shows up here with the reason and its measured effect.",
                 Rect::new(PAD, y, w, 60.0),
                 Font::Caption,
                 p.text3,
@@ -1545,14 +1548,12 @@ impl Popup {
         );
         y += 40.0;
         let consequence = match cfg.profile {
-            Profile::Conservative => {
-                "Only clears cache Windows was about to discard. Never trims apps."
-            }
+            Profile::Conservative => "Only takes the lightest steps. Never trims apps.",
             Profile::Balanced => {
                 "Clears low-value cache early and quiets idle background apps when memory gets tight."
             }
             Profile::Aggressive => {
-                "Keeps lots of RAM free. Apps you return to may take a moment to wake up."
+                "Keeps some RAM completely free and trims idle apps sooner. Apps you return to may take a moment to wake up."
             }
         };
         y += g.text_wrapped(
@@ -1564,7 +1565,7 @@ impl Popup {
         let tiers = [
             "Quiet idle background apps",
             "Clear low-priority cache",
-            "Clear standby cache when needed",
+            "Keep a small reserve of free memory for games",
             "Trim idle apps under pressure",
             "Idle maintenance (combine, cache cap)",
         ];
@@ -1578,6 +1579,19 @@ impl Popup {
             cfg.game_mode,
             Hit::GameMode,
         );
+        self.toggle_row(
+            g,
+            &mut y,
+            "Learn my apps and prepare them ahead",
+            cfg.learn,
+            Hit::Learn,
+        );
+        y += g.text_wrapped(
+            "Remembers on this PC only which apps you use and when. Turning it off deletes that.",
+            Rect::new(PAD, y, W - 2.0 * PAD, 40.0),
+            Font::Caption,
+            p.text3,
+        ) + 8.0;
 
         self.section(g, &mut y, "NOTIFICATIONS");
         self.toggle_row(

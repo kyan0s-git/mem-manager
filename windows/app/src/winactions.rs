@@ -4,7 +4,6 @@
 use crate::nt::{self, MemCommand};
 use crate::util::wide;
 use memmanager_core::actions::ActionSpec;
-use memmanager_core::profile::Profile;
 use memmanager_core::state::PressureState;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
@@ -18,16 +17,21 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Memory::{
-    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx, SetSystemFileCacheSize,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+    SetProcessWorkingSetSizeEx, SetSystemFileCacheSize, VirtualAlloc, VirtualFree,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, OpenProcess,
+    GetCurrentProcess, GetCurrentThread, MEMORY_PRIORITY_INFORMATION, OpenProcess,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     PROCESS_SET_QUOTA, ProcessMemoryPriority, ProcessPowerThrottling, SetProcessInformation,
+    SetThreadInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    THREAD_MODE_BACKGROUND_END, ThreadMemoryPriority,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
@@ -39,11 +43,10 @@ use windows::core::PCWSTR;
 pub mod ids {
     pub const DEPRIORITIZE: u8 = 1;
     pub const PURGE_LOW: u8 = 2;
-    pub const PURGE_STANDBY: u8 = 3;
+    pub const RESERVE: u8 = 3;
     pub const TRIM_IDLE: u8 = 4;
     pub const FLUSH_MODIFIED: u8 = 5;
     pub const COMBINE: u8 = 6;
-    pub const GAME_PURGE: u8 = 7;
     pub const OPTIMIZE_NOW: u8 = 20;
     pub const DEEP_CLEAN: u8 = 21;
 }
@@ -52,11 +55,10 @@ pub fn action_label(id: u8) -> &'static str {
     match id {
         ids::DEPRIORITIZE => "Quieted idle background apps",
         ids::PURGE_LOW => "Cleared low-priority cache",
-        ids::PURGE_STANDBY => "Cleared standby cache",
+        ids::RESERVE => "Set aside free memory",
         ids::TRIM_IDLE => "Trimmed idle apps",
         ids::FLUSH_MODIFIED => "Wrote out modified pages",
         ids::COMBINE => "Combined duplicate pages",
-        ids::GAME_PURGE => "Game mode: cleared standby cache",
         ids::OPTIMIZE_NOW => "Optimize now",
         ids::DEEP_CLEAN => "Deep clean",
         _ => "Action",
@@ -68,15 +70,14 @@ pub fn tier_of(id: u8) -> u8 {
     match id {
         ids::DEPRIORITIZE => 1,
         ids::PURGE_LOW => 2,
-        ids::PURGE_STANDBY | ids::GAME_PURGE => 3,
+        ids::RESERVE => 3,
         ids::TRIM_IDLE | ids::FLUSH_MODIFIED => 4,
         ids::COMBINE => 5,
         _ => 0,
     }
 }
 
-pub fn specs(profile: Profile) -> Vec<ActionSpec> {
-    let (sb_cap, sb_refill) = profile.standby_bucket();
+pub fn specs() -> Vec<ActionSpec> {
     let s = |id, tier, min_state, cooldown_s, cap, refill| ActionSpec {
         id,
         tier,
@@ -95,15 +96,7 @@ pub fn specs(profile: Profile) -> Vec<ActionSpec> {
             1e9,
         ),
         s(ids::PURGE_LOW, 2, PressureState::Elevated, 30.0, 10.0, 60.0),
-        s(ids::GAME_PURGE, 3, PressureState::Normal, 20.0, 30.0, 180.0),
-        s(
-            ids::PURGE_STANDBY,
-            3,
-            PressureState::High,
-            120.0,
-            sb_cap,
-            sb_refill,
-        ),
+        s(ids::RESERVE, 3, PressureState::Normal, 20.0, 30.0, 180.0),
         s(ids::TRIM_IDLE, 4, PressureState::High, 120.0, 6.0, 12.0),
         s(ids::FLUSH_MODIFIED, 4, PressureState::High, 300.0, 2.0, 4.0),
         s(ids::COMBINE, 5, PressureState::Normal, 3600.0, 1.0, 1.0),
@@ -121,6 +114,7 @@ impl Drop for OwnedHandle {
 
 pub const MEMORY_PRIORITY_VERY_LOW: u32 = 1;
 pub const MEMORY_PRIORITY_LOW: u32 = 2;
+pub const MEMORY_PRIORITY_MEDIUM: u32 = 3;
 pub const MEMORY_PRIORITY_NORMAL: u32 = 5;
 
 fn set_memory_priority_handle(h: HANDLE, prio: u32) -> bool {
@@ -196,6 +190,63 @@ pub fn cap_working_set(pid: u32, max_bytes: Option<usize>) -> bool {
     };
     unsafe {
         SetProcessWorkingSetSizeEx(h.0, min, max, SETPROCESSWORKINGSETSIZEEX_FLAGS(flags)).is_ok()
+    }
+}
+
+/// Runs `f` with this thread at background disk and CPU priority. Pages it reads
+/// keep `page_prio`, so they do not land at the bottom of the cache.
+pub fn background<T>(page_prio: u32, f: impl FnOnce() -> T) -> T {
+    unsafe {
+        let me = GetCurrentThread();
+        let on = SetThreadPriority(me, THREAD_MODE_BACKGROUND_BEGIN).is_ok();
+        let info = MEMORY_PRIORITY_INFORMATION {
+            MemoryPriority: windows::Win32::System::Threading::MEMORY_PRIORITY(page_prio),
+        };
+        let _ = SetThreadInformation(
+            me,
+            ThreadMemoryPriority,
+            (&info as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        );
+        let r = f();
+        if on {
+            let _ = SetThreadPriority(me, THREAD_MODE_BACKGROUND_END);
+        }
+        r
+    }
+}
+
+/// Takes `bytes` of RAM and gives it straight back, which leaves it on the free
+/// list: Windows supplies it from free memory, then the least useful cache.
+pub fn make_reserve(bytes: u64) -> bool {
+    unsafe {
+        let p = VirtualAlloc(
+            None,
+            bytes as usize,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if p.is_null() {
+            return false;
+        }
+        for off in (0..bytes as usize).step_by(4096) {
+            p.cast::<u8>().add(off).write_volatile(1);
+        }
+        VirtualFree(p, 0, MEM_RELEASE).is_ok()
+    }
+}
+
+/// Working set of one process (0 if it can't be read).
+pub fn working_set(pid: u32) -> u64 {
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return 0;
+    };
+    let h = OwnedHandle(h);
+    let mut c = PROCESS_MEMORY_COUNTERS::default();
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    match unsafe { GetProcessMemoryInfo(h.0, &mut c, cb) } {
+        Ok(()) => c.WorkingSetSize as u64,
+        Err(_) => 0,
     }
 }
 

@@ -7,6 +7,8 @@ pub struct Sample {
     pub total_bytes: u64,
     /// Windows: free + zero + standby[prio 0]. macOS: free (incl. speculative).
     pub fast_avail_bytes: u64,
+    /// Windows: free + zero + standby (all priorities). macOS: 0.
+    pub avail_bytes: u64,
     /// Windows: standby (all priorities). macOS: external + purgeable.
     pub cache_bytes: u64,
     /// Windows only.
@@ -75,20 +77,25 @@ impl WinPressure {
     }
 }
 
+/// Available memory (free plus cache) below this multiple of the profile's
+/// free target starts to count as physical pressure.
+pub const AVAIL_PER_TARGET: f64 = 3.0;
+
 pub fn pressure_windows(cur: &Sample, prev: Option<&Sample>, free_target_frac: f64) -> WinPressure {
     let total = cur.total_bytes.max(1) as f64;
-    let f_target = free_target_frac * total;
-    let phys = clamp01((f_target - cur.fast_avail_bytes as f64) / f_target);
+    // Cache counts as available: handing 1 GiB of it to an app costs about a
+    // tenth of a second, so a full cache with little "free" memory is healthy.
+    let target = AVAIL_PER_TARGET * free_target_frac * total;
+    let avail = cur.avail_bytes as f64;
+    let phys = clamp01((target - avail) / target);
     let commit = if cur.commit_limit > 0 {
         clamp01((cur.commit_bytes as f64 / cur.commit_limit as f64 - 0.70) / 0.25)
     } else {
         0.0
     };
-    // Cache recycling only signals pressure while fast memory is actually short:
-    // with plenty free, Windows repurposing standby pages (e.g. during large file
-    // copies) is normal and must not raise the state. Full weight at or below the
-    // free target, fading to zero at twice the target.
-    let short = clamp01((2.0 * f_target - cur.fast_avail_bytes as f64) / f_target);
+    // Recycling useful cache only signals pressure while available memory is
+    // short: full weight at or below the target, none at twice the target.
+    let short = clamp01((2.0 * target - avail) / target);
     let churn = match dt_s(cur, prev) {
         Some((dt, prev)) => {
             let pages = cur.churn_pages_cum.saturating_sub(prev.churn_pages_cum) as f64;
@@ -141,15 +148,15 @@ mod tests {
         };
         let cur = Sample {
             t_ms: 10_000,
-            fast_avail_bytes: gib / 2,
+            avail_bytes: 3 * gib / 2,
             commit_bytes: 20 * gib,
             commit_limit: 24 * gib,
             churn_pages_cum: 0,
             ..prev
         };
         let p = pressure_windows(&cur, Some(&prev), 0.06);
-        // F_target = 0.96 GiB, avail 0.5 GiB ⇒ phys ≈ 0.479
-        assert!((p.phys - (0.96 - 0.5) / 0.96).abs() < 1e-9);
+        // Target = 3 × 0.96 GiB, available 1.5 GiB ⇒ phys ≈ 0.479
+        assert!((p.phys - (2.88 - 1.5) / 2.88).abs() < 1e-9);
         // commit 83.3% ⇒ (0.8333-0.70)/0.25 ≈ 0.533
         assert!((p.commit - (20.0 / 24.0 - 0.70) / 0.25).abs() < 1e-9);
         assert_eq!(p.churn, 0.0);
@@ -171,7 +178,7 @@ mod tests {
         let pages = (0.004 * (32 * gib) as f64 * 10.0 / 4096.0) as u64;
         let busy = |free: u64| Sample {
             t_ms: 10_000,
-            fast_avail_bytes: free,
+            avail_bytes: free,
             churn_pages_cum: pages,
             ..prev
         };
@@ -183,6 +190,26 @@ mod tests {
         let p = pressure_windows(&busy(gib), Some(&prev), 0.06);
         assert!((p.churn - 1.0).abs() < 1e-9);
         assert_eq!(p.driver(), Driver::Churn);
+    }
+
+    #[test]
+    fn a_full_cache_is_not_pressure() {
+        let gib = 1u64 << 30;
+        let s = Sample {
+            page_size: 4096,
+            total_bytes: 16 * gib,
+            fast_avail_bytes: 0,
+            cache_bytes: 6 * gib,
+            avail_bytes: 6 * gib,
+            ..Default::default()
+        };
+        assert_eq!(pressure_windows(&s, None, 0.06).p(), 0.0);
+        let s = Sample {
+            cache_bytes: gib / 4,
+            avail_bytes: gib / 4,
+            ..s
+        };
+        assert!(pressure_windows(&s, None, 0.06).phys > 0.85);
     }
 
     #[test]

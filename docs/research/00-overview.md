@@ -66,8 +66,8 @@ processes then soft-fault (or, worse, hard-fault) their pages back in.
 
 1. Lower the memory priority of idle background processes, so their pages are repurposed first.
 2. Purge the low-priority standby list when free memory is low.
-3. Purge the full standby list only when the cache is *already being cannibalised*, as shown by
-   `RepurposedPagesByPriority` [W1].
+3. Keep a small free reserve for games. (Until 0.5 this step purged the full standby list. Measuring
+   showed that costs more than it gains, so it is now manual only.)
 4. Under commit pressure, selectively trim idle, non-foreground processes and flush the modified
    list.
 5. When the system is idle, combine identical pages and cap a bloated file cache.

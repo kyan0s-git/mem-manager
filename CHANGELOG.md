@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.5.0 — learns what you use and has it ready
+
+### Windows
+- **Learns your apps and prepares them.** MemManager learns which apps you use, in what order and
+  when, records which parts of their files they need, and reads those into spare memory before you
+  open them. Wrong guesses make it more careful. Everything stays on your PC; **Settings → Learn my
+  apps and prepare them ahead** turns it off and deletes it.
+- **Faster return to paged-out apps.** Their memory is fetched in bulk, ahead of time or as you
+  switch.
+- **Looks ahead.** When memory is about to get tight, the two free steps run before it does.
+- **No more automatic clearing of the whole cache.** It was measured to cost more than it gains. Game
+  mode and the Aggressive profile keep a small free reserve instead. Deep clean still clears
+  everything.
+- **Pressure is judged on available memory**, so a full cache no longer reads as "High".
+- **Trims are checked per app.** An app that takes its memory straight back is left alone for longer.
+- [How it works](docs/architecture/proactive-engine.md) and
+  [what was measured](docs/benchmarks.md#proactive-experiments-windows), including the ideas that
+  did not work. `memmanager.exe --lab` repeats the experiments.
+
+### macOS
+- No changes.
+
+### Known limitations
+- The gains were measured on a test machine with the cache emptied first. How much you notice depends
+  on your PC.
+- Store apps are not learned.
+
 ## v0.4.0 — virtual memory, no false alarms, and quit offers on macOS
 
 ### Windows

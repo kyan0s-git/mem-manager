@@ -283,6 +283,13 @@ pub fn summary(actions: usize, freed: u64, slowdowns: usize) -> String {
     format!("{n} · {} back · {slow}", fmt_bytes(freed))
 }
 
+/// "Prepared 12 apps ahead of time · 9 were used soon after."
+pub fn prepared_line((used, unused): (u32, u32)) -> Option<String> {
+    let n = used + unused;
+    let apps = if n == 1 { "app" } else { "apps" };
+    (n > 0).then(|| format!("Prepared {n} {apps} ahead of time · {used} used soon after."))
+}
+
 /// What MemManager is doing right now, in a few words; when memory is under
 /// pressure it names the cause, so a "Critical" with lots of free RAM explains
 /// itself (virtual memory, not RAM).
@@ -324,7 +331,7 @@ pub fn now_line(
 /// Horizontal position (0 = left, 1 = now) of an event `age_ms` ago on a
 /// graph spanning `window_ms`; `None` if it is off the graph.
 pub fn marker_pos(age_ms: u64, window_ms: u64) -> Option<f32> {
-    (window_ms > 0 && age_ms <= window_ms).then(|| 1.0 - age_ms as f32 / window_ms as f32)
+    (window_ms > 0 && age_ms <= window_ms).then_some(1.0 - age_ms as f32 / window_ms as f32)
 }
 
 /// Explainer page linked from the dashboard.

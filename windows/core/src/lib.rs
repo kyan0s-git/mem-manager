@@ -8,12 +8,16 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod apps;
 pub mod cadence;
+pub mod forecast;
 pub mod leak;
+pub mod plan;
 pub mod profile;
 pub mod ring;
 pub mod sample;
 pub mod state;
+pub mod trims;
 
 /// Version of the policy-engine spec this crate implements.
 pub const SPEC_VERSION: u32 = 1;

@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::nt::{self, MemCommand};
 use crate::pool::PoolMonitor;
 use crate::privilege::Privileges;
+use crate::proactive::{self, Proactive};
 use crate::procs::ProcTable;
 use crate::shared::{
     ActivityRow, Caps, Command, Notice, ProcActionKind, ProcRow, Shared, Snapshot,
@@ -13,10 +14,13 @@ use crate::sysmem::{SysReading, SysSampler};
 use crate::winactions::{self as wa, Lowered, Outcome, ids};
 use memmanager_core::actions::{Ledger, RegretTracker, Scheduler};
 use memmanager_core::cadence::{cadence, tolerance_ms};
+use memmanager_core::forecast::Forecast;
 use memmanager_core::leak::eta_hours;
+use memmanager_core::profile::Profile;
 use memmanager_core::ring::Ring;
-use memmanager_core::sample::{Driver, Sample, pressure_windows};
+use memmanager_core::sample::{AVAIL_PER_TARGET, Driver, Sample, pressure_windows};
 use memmanager_core::state::{PressureState, StateMachine};
+use memmanager_core::trims::{JUDGE_AFTER_MS, Trim, TrimCoach};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -58,6 +62,16 @@ struct Act {
 const LOW_MEM_SUPPRESS_MS: u64 = 30_000;
 const ACTING_MS: u64 = 1_500;
 const COMMIT_WARN_FRACTION: f64 = 0.90;
+/// An app this likely to come back soon is not trimmed or quieted.
+const SOON: f64 = 0.35;
+
+/// A trim waiting to be judged.
+struct Trimmed {
+    pid: u32,
+    create_time: i64,
+    key: String,
+    trim: Trim,
+}
 
 pub fn self_memory() -> (u64, u64) {
     let mut c = PROCESS_MEMORY_COUNTERS_EX {
@@ -93,6 +107,12 @@ pub struct Engine {
     pub lowered: Lowered,
     prev_sample: Option<Sample>,
     pub last: SysReading,
+    forecast: Forecast,
+    /// Seconds until memory gets tight, if it is heading there.
+    pub tight_in: Option<f64>,
+    trims: Vec<Trimmed>,
+    coach: TrimCoach,
+    pub proactive: Proactive,
     pub last_p: f64,
     /// What sets the pressure right now (RAM, virtual memory or cache churn).
     pub driver: Driver,
@@ -121,9 +141,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(shared: Arc<Shared>, cfg: Config, privileges: Privileges, now: u64) -> Engine {
+        let dir = cfg.learn.then(Proactive::default_dir).flatten();
         let mut e = Engine {
+            proactive: Proactive::new(shared.clone(), dir, now),
             shared,
-            scheduler: Scheduler::new(&wa::specs(cfg.profile), now),
+            scheduler: Scheduler::new(&wa::specs(), now),
             cfg,
             sampler: SysSampler::new(),
             procs: ProcTable::new(now),
@@ -135,6 +157,10 @@ impl Engine {
             lowered: Lowered::default(),
             prev_sample: None,
             last: SysReading::default(),
+            forecast: Forecast::default(),
+            tight_in: None,
+            trims: Vec::new(),
+            coach: TrimCoach::default(),
             last_p: 0.0,
             driver: Driver::None,
             history: Ring::new(),
@@ -176,23 +202,20 @@ impl Engine {
 
     pub fn set_config(&mut self, cfg: Config, now: u64) {
         let profile_changed = cfg.profile != self.cfg.profile;
+        if cfg.learn != self.cfg.learn {
+            // Off means gone: what was learned is deleted. On starts afresh.
+            let dir = cfg.learn.then(Proactive::default_dir).flatten();
+            let old = std::mem::replace(
+                &mut self.proactive,
+                Proactive::new(self.shared.clone(), None, now),
+            );
+            old.forget();
+            self.proactive = Proactive::new(self.shared.clone(), dir, now);
+        }
         self.cfg = cfg;
-        if profile_changed {
-            // Rebuild buckets for the new profile, keep penalties.
-            let old = std::mem::take(&mut self.scheduler.actions);
-            self.scheduler = Scheduler::new(&wa::specs(self.cfg.profile), now);
-            for a in self.scheduler.actions.iter_mut() {
-                if let Some(o) = old.iter().find(|o| o.spec.id == a.spec.id) {
-                    a.penalty = o.penalty;
-                    a.last_run_ms = o.last_run_ms;
-                }
-            }
-            if self.file_cache_capped
-                && self.cfg.profile != memmanager_core::profile::Profile::Aggressive
-            {
-                wa::set_file_cache_cap(None);
-                self.file_cache_capped = false;
-            }
+        if profile_changed && self.file_cache_capped && self.cfg.profile != Profile::Aggressive {
+            wa::set_file_cache_cap(None);
+            self.file_cache_capped = false;
         }
         self.apply_tier_toggles();
     }
@@ -219,8 +242,12 @@ impl Engine {
                 }
             }
             Command::ForegroundChanged => {
-                let fg = wa::foreground_pid();
-                self.lowered.restore(fg);
+                self.foreground(wa::foreground_pid(), now);
+            }
+            Command::Done(d) => {
+                if let Some(e) = self.proactive.done(d, now) {
+                    self.note(e, now);
+                }
             }
             Command::Display(on) => {
                 self.display_off = !on;
@@ -234,6 +261,66 @@ impl Engine {
             Command::Quit => return false,
         }
         true
+    }
+
+    /// An app came to the front.
+    pub fn foreground(&mut self, pid: u32, now: u64) {
+        self.lowered.restore(pid);
+        // The user wants it back: that says nothing about the trim itself.
+        self.trims.retain(|t| t.pid != pid);
+        if self.cfg.learn && !self.procs.map.contains_key(&pid) {
+            self.tick_procs(now);
+        }
+        self.with_proactive(now, |p, c| p.foreground(pid, c, now));
+    }
+
+    /// Learning and preparing; cheap when there is nothing to do.
+    pub fn tick_proactive(&mut self, now: u64) {
+        for e in self.with_proactive(now, |p, c| p.tick(c, now)) {
+            self.note(e, now);
+        }
+    }
+
+    fn with_proactive<T>(
+        &mut self,
+        now: u64,
+        f: impl FnOnce(&mut Proactive, &proactive::Ctx) -> T,
+    ) -> T {
+        let calm = self.sm.state() == PressureState::Normal
+            && self.tight_in.is_none()
+            && self.last.total > 0
+            && !self.on_battery
+            && !self.game_mode
+            && !self.paused(now);
+        let c = proactive::Ctx {
+            procs: &self.procs,
+            cfg: &self.cfg,
+            r: &self.last,
+            calm,
+            paused: self.paused(now),
+        };
+        f(&mut self.proactive, &c)
+    }
+
+    fn note(&mut self, e: proactive::Event, now: u64) {
+        match e {
+            proactive::Event::New { title, why, detail } => self.log(Act {
+                t_ms: now,
+                title,
+                why,
+                detail,
+                manual: false,
+                alert: false,
+                action: false,
+                pf_before: 0,
+                pf_after: None,
+            }),
+            proactive::Event::Outcome { title, text } => {
+                if let Some(a) = self.activity.iter_mut().rev().find(|a| a.title == title) {
+                    a.detail = format!("{} · {text}", a.detail);
+                }
+            }
+        }
     }
 
     fn proc_action(&mut self, pid: u32, kind: ProcActionKind, now: u64) {
@@ -323,6 +410,9 @@ impl Engine {
             }
         }
         self.last = r;
+        self.forecast.observe(now, r.sample.avail_bytes);
+        let tight = AVAIL_PER_TARGET * self.cfg.profile.free_target_frac() * r.total as f64;
+        self.tight_in = self.forecast.time_to(tight as u64);
         if self.last_history_ms == 0 || now.saturating_sub(self.last_history_ms) >= HISTORY_EVERY_MS
         {
             self.history.push(r.used_fraction() as f32);
@@ -419,8 +509,7 @@ impl Engine {
     }
 
     fn maybe_file_cache_cap(&mut self, r: &SysReading) {
-        let aggressive = self.cfg.profile == memmanager_core::profile::Profile::Aggressive
-            && self.cfg.auto_tiers[4];
+        let aggressive = self.cfg.profile == Profile::Aggressive && self.cfg.auto_tiers[4];
         if !aggressive || !self.caps.file_cache {
             return;
         }
@@ -442,7 +531,6 @@ impl Engine {
         let total = r.total.max(1) as f64;
         let caps = self.caps;
         let game = self.game_mode;
-        let f_target = self.cfg.profile.free_target_frac() * total;
         let trim_idle = self.cfg.profile.trim_idle_min() as f64;
         let fg = wa::foreground_pid();
         let has_idle = !self
@@ -452,19 +540,25 @@ impl Engine {
         let user_idle = wa::user_idle_ms() >= 5 * 60_000;
         let on_ac = !self.on_battery;
         let max_tier = self.cfg.profile.max_auto_tier();
+        // Heading for trouble: take the two cheap steps before it arrives.
+        let early = state == PressureState::Normal && self.tight_in.is_some();
+        let (state, s, max_tier) = if early {
+            let e = PressureState::Elevated;
+            (e, s.max(e.enter_threshold()), max_tier.min(2))
+        } else {
+            (state, s, max_tier)
+        };
+        let reserve = self.reserve_bytes();
+        let wants_reserve = game || self.cfg.profile == Profile::Aggressive;
         let pick = self.scheduler.pick(state, s, now, max_tier, |id| match id {
             ids::DEPRIORITIZE => !game && has_idle,
             ids::PURGE_LOW => caps.mem_commands && caps.lists && r.standby_prio0 >= 256 * MIB,
-            ids::GAME_PURGE => {
-                game && caps.mem_commands
-                    && (r.free_zero as f64) < (1u64 << 30).max((0.06 * total) as u64) as f64
-                    && r.standby >= 1 << 30
-            }
-            ids::PURGE_STANDBY => {
-                !game
-                    && caps.mem_commands
-                    && (r.sample.fast_avail_bytes as f64) < f_target
-                    && r.low_repurpose_rate >= 0.0005 * total
+            ids::RESERVE => {
+                wants_reserve
+                    && r.has_lists
+                    && r.free_zero < reserve / 2
+                    && r.standby >= 3 * reserve
+                    && r.commit_limit.saturating_sub(r.commit) >= 3 * reserve
             }
             ids::TRIM_IDLE => !game && physical && has_idle,
             ids::FLUSH_MODIFIED => {
@@ -476,6 +570,11 @@ impl Engine {
         if let Some(id) = pick {
             self.execute(id, now, false);
         }
+    }
+
+    /// Free memory kept ready for sudden demand: 5% of RAM, at most 1 GiB.
+    fn reserve_bytes(&self) -> u64 {
+        (self.last.total / 20).min(1 << 30)
     }
 
     /// Runs one action now and records it in the ledger.
@@ -516,9 +615,9 @@ impl Engine {
                     &mut out,
                 );
             }
-            ids::PURGE_STANDBY | ids::GAME_PURGE => {
-                out.ok =
-                    wa::run_mem_command(MemCommand::PurgeStandbyList, "purge_standby", &mut out);
+            ids::RESERVE => {
+                self.proactive.reserve(self.reserve_bytes());
+                out.ok = true;
             }
             ids::TRIM_IDLE => {
                 names = self.trim_idle(now, trim_idle, 5);
@@ -662,17 +761,18 @@ impl Engine {
             };
         }
         match id {
-            ids::DEPRIORITIZE => "Memory got busy; idle background apps now go last in line".into(),
+            ids::DEPRIORITIZE => match self.tight_in {
+                Some(t) if t > 0.0 && self.sm.state() == PressureState::Normal => format!(
+                    "Memory is filling up and would get tight in about {t:.0} s; idle apps now go last in line"
+                ),
+                _ => "Memory got busy; idle background apps now go last in line".into(),
+            },
             ids::PURGE_LOW => format!(
                 "{} of cache that Windows itself marked least useful",
                 b(r.standby_prio0)
             ),
-            ids::PURGE_STANDBY => format!(
-                "Only {} was quickly free and Windows was already recycling its cache",
-                b(r.sample.fast_avail_bytes)
-            ),
-            ids::GAME_PURGE => format!(
-                "A full-screen game is running and free memory fell to {}",
+            ids::RESERVE => format!(
+                "Only {} was completely free. Sudden demand is served faster from a small reserve; the rest of the cache stays",
                 b(r.free_zero)
             ),
             ids::TRIM_IDLE => "Apps were competing for memory; these were idle and silent".into(),
@@ -710,6 +810,7 @@ impl Engine {
             .idle_candidates(now, idle_min, 50 * MIB, fg, &self.cfg)
             .into_iter()
             .filter(|p| !audible.contains(&p.pid) && !self.lowered.contains(p.pid))
+            .filter(|p| self.proactive.soon(&p.key) < SOON)
             .take(max)
             .map(|p| (p.pid, p.create_time))
             .collect();
@@ -729,19 +830,31 @@ impl Engine {
     fn trim_idle(&mut self, now: u64, idle_min: f64, max: usize) -> Vec<String> {
         let fg = wa::foreground_pid();
         let audible = wa::audible_pids();
-        let cands: Vec<u32> = self
+        let cands: Vec<(u32, u64)> = self
             .procs
             .idle_candidates(now, idle_min, 100 * MIB, fg, &self.cfg)
             .into_iter()
-            .filter(|p| !audible.contains(&p.pid))
+            .filter(|p| !audible.contains(&p.pid) && self.coach.allowed(&p.key, now))
+            .filter(|p| self.proactive.soon(&p.key) < SOON)
             .take(max)
-            .map(|p| p.pid)
+            .map(|p| (p.pid, p.working_set))
             .collect();
         let mut names = Vec::new();
-        for pid in cands {
+        for (pid, before) in cands {
             if wa::trim(pid) {
                 self.mark_acted(pid, now, "trimmed");
                 if let Some(p) = self.procs.map.get(&pid) {
+                    self.trims.retain(|t| t.pid != pid);
+                    self.trims.push(Trimmed {
+                        pid,
+                        create_time: p.create_time,
+                        key: p.key.clone(),
+                        trim: Trim {
+                            t_ms: now,
+                            before,
+                            after: wa::working_set(pid),
+                        },
+                    });
                     names.push(p.name.clone());
                 }
             }
@@ -756,6 +869,16 @@ impl Engine {
         let map = &self.procs.map;
         self.lowered
             .prune(|pid, ct| map.get(&pid).is_some_and(|p| p.create_time == ct));
+        let coach = &mut self.coach;
+        self.trims.retain(|t| {
+            let p = map.get(&t.pid).filter(|p| p.create_time == t.create_time);
+            let Some(p) = p else { return false };
+            let due = now.saturating_sub(t.trim.t_ms) >= JUDGE_AFTER_MS;
+            if due {
+                coach.judge(&t.key, &t.trim, p.working_set, now);
+            }
+            !due
+        });
         let headroom_mib =
             self.last.commit_limit.saturating_sub(self.last.commit) as f64 / memmanager_core::MIB;
         let mut alerts = Vec::new();
@@ -909,11 +1032,13 @@ impl Engine {
             self_working_set: self_ws,
             task_registered: self.task_registered,
             lowered_count: self.lowered.len(),
+            prepared: self.proactive.score(),
         }
     }
 
     pub fn shutdown(&mut self) {
         self.lowered.restore_all();
+        self.proactive.shutdown(&self.cfg);
         if self.file_cache_capped {
             wa::set_file_cache_cap(None);
         }
@@ -956,7 +1081,10 @@ pub fn run(shared: Arc<Shared>, cfg: Config, privileges: Privileges) {
         );
         let mut wait_ms = INFINITE;
         if let Some(c) = cad {
-            let due = eng.next_sys_ms.min(eng.next_proc_ms);
+            let due = eng
+                .next_sys_ms
+                .min(eng.next_proc_ms)
+                .min(eng.proactive.next_due());
             let delay = due.saturating_sub(now);
             match timer {
                 Some(t) => {
@@ -1015,6 +1143,9 @@ pub fn run(shared: Arc<Shared>, cfg: Config, privileges: Privileges) {
                 eng.tick_system(now, false);
                 eng.next_sys_ms = now + c.system_ms as u64;
             }
+        }
+        if cad.is_some() {
+            eng.tick_proactive(now);
         }
         let snap = eng.snapshot(now);
         shared.publish(snap);

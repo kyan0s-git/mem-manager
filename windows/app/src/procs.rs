@@ -79,6 +79,12 @@ impl Proc {
         now_ms.saturating_sub(self.last_cpu_change_ms) as f64 / 60_000.0
     }
 
+    /// Committed private memory that is not in RAM. An upper bound: memory the
+    /// app reserved but never touched is counted too.
+    pub fn absent(&self) -> u64 {
+        self.private.saturating_sub(self.working_set)
+    }
+
     pub fn is_critical(&self) -> bool {
         self.pid <= 4 || CRITICAL.contains(&self.key.as_str())
     }
@@ -93,7 +99,7 @@ pub struct ProcTable {
     pub self_pid: u32,
 }
 
-fn filetime_now() -> i64 {
+pub fn filetime_now() -> i64 {
     let ft = unsafe { GetSystemTimeAsFileTime() };
     ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64
 }

@@ -114,6 +114,8 @@ pub struct Config {
     /// Automatic action toggles for tiers 1..=5.
     pub auto_tiers: [bool; 5],
     pub game_mode: bool,
+    /// Learn which apps are used when, and prepare them ahead of time.
+    pub learn: bool,
     pub translucent: bool,
     /// Friendly values (default): "ready for apps", cache shown as a speed-up,
     /// calm state names. Off: Windows' standard terms (In use, Standby, …).
@@ -167,6 +169,7 @@ impl Default for Config {
             custom_colors: [0x0078D4, 0xB58400, 0xC8551B, 0xC42B1C],
             auto_tiers: [true; 5],
             game_mode: true,
+            learn: true,
             translucent: true,
             friendly: true,
             explained: false,
@@ -283,6 +286,7 @@ impl Config {
                     }
                 }
                 ("behaviour", "game_mode") => c.game_mode = parse_bool(v).unwrap_or(c.game_mode),
+                ("behaviour", "learn") => c.learn = parse_bool(v).unwrap_or(c.learn),
                 ("behaviour", "exclusions") => c.exclusions = parse_list(v),
                 ("behaviour", "heavy") => c.heavy = parse_list(v),
                 ("behaviour", "ignore_leaks") => c.ignore_leaks = parse_list(v),
@@ -330,6 +334,7 @@ impl Config {
             s += &format!("tier{}={}\n", i + 1, b(*t));
         }
         s += &format!("game_mode={}\n", b(self.game_mode));
+        s += &format!("learn={}\n", b(self.learn));
         s += &format!("exclusions={}\n", self.exclusions.join(";"));
         s += &format!("heavy={}\n", self.heavy.join(";"));
         s += &format!("ignore_leaks={}\n", self.ignore_leaks.join(";"));
@@ -406,6 +411,7 @@ mod tests {
         c.auto_tiers[3] = false;
         c.exclusions = vec!["game.exe".into(), "obs64.exe".into()];
         c.notify_results = true;
+        c.learn = false;
         c.friendly = false;
         c.explained = true;
         c.auto_update = false;
