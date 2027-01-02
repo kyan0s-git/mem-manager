@@ -4,15 +4,42 @@
 //! Every experiment alternates the two arms and repeats them, so a one-off
 //! disk hiccup cannot decide the result.
 
+use crate::config::Config;
 use crate::nt::{self, MemCommand};
+use crate::proactive::{Done, Proactive};
+use crate::shared::Shared;
 use crate::sysmem::SysSampler;
 use crate::util::{json_str, now_ms};
+use crate::worker::{Engine, self_memory};
 use crate::{privilege, procs, warm, winactions as wa};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Memory::{
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+};
 
+const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+const CHROME_IDLE: &[&str] = &[
+    "--headless=new",
+    "--no-first-run",
+    "--user-data-dir={T}",
+    "--remote-debugging-port=0",
+    "about:blank",
+];
+const CHROME_ONCE: &[&str] = &[
+    "--headless=new",
+    "--no-first-run",
+    "--user-data-dir={T}-run",
+    "--dump-dom",
+    "about:blank",
+];
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
@@ -97,6 +124,33 @@ impl Drop for Kid {
     fn drop(&mut self) {
         let _ = self.c.kill();
         let _ = self.c.wait();
+    }
+}
+
+/// Guarantees a process at least `bytes` of resident memory. `None` lifts it.
+fn set_ws_floor(pid: u32, bytes: Option<usize>) -> bool {
+    const MIN_ENABLE: u32 = 0x1;
+    const MIN_DISABLE: u32 = 0x2;
+    const MAX_DISABLE: u32 = 0x8;
+    let Ok(h) = (unsafe {
+        OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }) else {
+        return false;
+    };
+    let (min, max, flags) = match bytes {
+        Some(b) => (b, b + (64 << 20), MIN_ENABLE | MAX_DISABLE),
+        // The Windows defaults: 50 and 345 pages, both soft.
+        None => (50 * 4096, 345 * 4096, MIN_DISABLE | MAX_DISABLE),
+    };
+    unsafe {
+        let ok = SetProcessWorkingSetSizeEx(h, min, max, SETPROCESSWORKINGSETSIZEEX_FLAGS(flags))
+            .is_ok();
+        let _ = CloseHandle(h);
+        ok
     }
 }
 
@@ -487,7 +541,7 @@ impl Lab {
                         wa::set_memory_priority(hog.pid(), 1);
                     }
                     "floor" => {
-                        wa::set_ws_floor(app.pid(), Some(1500 << 20));
+                        set_ws_floor(app.pid(), Some(1500 << 20));
                     }
                     _ => {}
                 }
@@ -509,6 +563,162 @@ impl Lab {
                 );
             }
         }
+    }
+}
+
+/// Starts a program that stays up until it is dropped (with its children).
+struct App(Child);
+
+impl App {
+    fn start(exe: &Path, args: &[String]) -> Option<App> {
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .map(App)
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &self.0.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.0.wait();
+    }
+}
+
+impl Lab {
+    /// The whole engine, end to end: it watches a routine (Node, then Chrome),
+    /// and has to have Chrome ready the next time Node comes to the front.
+    fn engine(&mut self) {
+        let (Some(chrome), Some(node)) = (find_exe(CHROME), find_exe("node.exe")) else {
+            return;
+        };
+        let tmp = self.dir.join("prof-engine").display().to_string();
+        let fill =
+            |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.replace("{T}", &tmp)).collect() };
+        let (idle, once) = (fill(CHROME_IDLE), fill(CHROME_ONCE));
+        let timed = || {
+            let t = Instant::now();
+            let _ = Command::new(&chrome)
+                .args(&once)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            t.elapsed().as_secs_f64() * 1000.0
+        };
+        let Ok(shared) = Shared::new() else { return };
+        let shared = Arc::new(shared);
+        let cfg = Config {
+            learn: false,
+            ..Config::default()
+        };
+        let p = privilege::enable_all();
+        let mut eng = Engine::new(shared.clone(), cfg.clone(), p, now_ms());
+        eng.cfg.learn = true;
+        eng.proactive = Proactive::new(shared.clone(), Some(self.dir.join("apps")), now_ms());
+        eng.proactive.any_session = true;
+        // Runs the engine the way the worker thread does, for `ms`.
+        let go = |eng: &mut Engine, ms: u64| -> Vec<Done> {
+            let mut done = Vec::new();
+            let end = now_ms() + ms;
+            let mut tick = 0;
+            while now_ms() < end {
+                let now = now_ms();
+                if now >= tick {
+                    eng.tick_procs(now);
+                    eng.tick_system(now, false);
+                    tick = now + 1000;
+                }
+                eng.tick_proactive(now);
+                for c in shared.take_commands() {
+                    if let crate::shared::Command::Done(d) = &c {
+                        done.push(d.clone());
+                    }
+                    eng.handle(c, now);
+                }
+                nap(100);
+            }
+            done
+        };
+        let Some(editor) = App::start(&node, &["-i".into()]) else {
+            return;
+        };
+        timed(); // first-run work
+        for day in 0..3 {
+            eng.foreground(editor.0.id(), now_ms());
+            go(&mut eng, 3_500);
+            let Some(app) = App::start(&chrome, &idle) else {
+                return;
+            };
+            nap(1500);
+            eng.foreground(app.0.id(), now_ms());
+            go(&mut eng, if day == 0 { 25_000 } else { 3_500 });
+        }
+        for rep in 0..4 {
+            for arm in ["stock", "engine"] {
+                nap(500);
+                purge();
+                let before = lists();
+                let mut read = 0.0;
+                let mut ms = 0.0;
+                if arm == "engine" {
+                    eng.foreground(editor.0.id(), now_ms());
+                    for d in go(&mut eng, 8_000) {
+                        if let Done::Prepared { read: r, ms: m, .. } = d {
+                            read += r as f64 / MIB as f64;
+                            ms += m;
+                        }
+                    }
+                } else {
+                    nap(8_000);
+                }
+                let l = lists();
+                let launch = timed();
+                if arm == "engine" {
+                    if let Some(app) = App::start(&chrome, &idle) {
+                        nap(1500);
+                        eng.foreground(app.0.id(), now_ms());
+                        go(&mut eng, 3_500);
+                    }
+                }
+                let (hits, misses) = eng.proactive.score();
+                self.note(
+                    "engine",
+                    arm,
+                    &[
+                        ("rep", rep as f64),
+                        ("launch_ms", launch),
+                        ("read_mib", read),
+                        ("prepare_ms", ms),
+                        ("hits", hits as f64),
+                        ("misses", misses as f64),
+                        ("private_kib", self_memory().0 as f64 / 1024.0),
+                    ],
+                    &format!("{before} => {l}"),
+                );
+            }
+        }
+        let rows = {
+            let _ = eng.handle(crate::shared::Command::PopupVisible(true), now_ms());
+            eng.snapshot(now_ms()).activity
+        };
+        for a in rows {
+            self.note(
+                "engine",
+                "log",
+                &[("t", 0.0)],
+                &format!("{} | {} | {}", a.title, a.why, a.detail),
+            );
+        }
+        eng.shutdown();
     }
 }
 
@@ -547,26 +757,11 @@ pub fn run(which: &str, out: Option<String>) -> i32 {
     let all = which.is_empty() || which == "all";
     let want = |n: &str| all || which.split(',').any(|w| w == n);
     if want("launch") {
-        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
-        lab.launch(
-            "chrome",
-            chrome,
-            &[
-                "--headless=new",
-                "--no-first-run",
-                "--user-data-dir={T}",
-                "--remote-debugging-port=0",
-                "about:blank",
-            ],
-            &[
-                "--headless=new",
-                "--no-first-run",
-                "--user-data-dir={T}-run",
-                "--dump-dom",
-                "about:blank",
-            ],
-        );
+        lab.launch("chrome", CHROME, CHROME_IDLE, CHROME_ONCE);
         lab.launch("node", "node.exe", &["-i"], &["-e", "0"]);
+    }
+    if want("engine") {
+        lab.engine();
     }
     if want("swapin") {
         lab.swapin();

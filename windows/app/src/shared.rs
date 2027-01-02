@@ -100,6 +100,8 @@ pub struct Snapshot {
     pub self_working_set: u64,
     pub task_registered: bool,
     pub lowered_count: usize,
+    /// Apps prepared ahead of use: (used, not used).
+    pub prepared: (u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +129,8 @@ pub enum Command {
         kind: ProcActionKind,
     },
     TaskRegistered(bool),
+    /// Background work of the proactive engine finished.
+    Done(crate::proactive::Done),
     Quit,
 }
 

@@ -283,6 +283,13 @@ pub fn summary(actions: usize, freed: u64, slowdowns: usize) -> String {
     format!("{n} · {} back · {slow}", fmt_bytes(freed))
 }
 
+/// "Prepared 12 apps ahead of time · 9 were used soon after."
+pub fn prepared_line((used, unused): (u32, u32)) -> Option<String> {
+    let n = used + unused;
+    let apps = if n == 1 { "app" } else { "apps" };
+    (n > 0).then(|| format!("Prepared {n} {apps} ahead of time · {used} used soon after."))
+}
+
 /// What MemManager is doing right now, in a few words; when memory is under
 /// pressure it names the cause, so a "Critical" with lots of free RAM explains
 /// itself (virtual memory, not RAM).

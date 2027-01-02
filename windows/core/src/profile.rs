@@ -85,15 +85,6 @@ impl Profile {
         }
     }
 
-    /// Full standby purge bucket: (capacity, refill per hour).
-    pub fn standby_bucket(self) -> (f64, f64) {
-        match self {
-            Profile::Conservative => (1.0, 1.0),
-            Profile::Balanced => (2.0, 4.0),
-            Profile::Aggressive => (4.0, 12.0),
-        }
-    }
-
     /// Selective-trim candidates must have been idle at least this long.
     pub fn trim_idle_min(self) -> u32 {
         match self {

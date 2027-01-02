@@ -22,6 +22,8 @@ mod pool;
 #[cfg(windows)]
 mod privilege;
 #[cfg(windows)]
+mod proactive;
+#[cfg(windows)]
 mod procs;
 #[cfg(windows)]
 mod selftest;

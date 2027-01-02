@@ -45,6 +45,65 @@ pub fn choose(mut bets: Vec<Bet>, mut budget: u64) -> Vec<Bet> {
     bets
 }
 
+/// A bet is settled after this many app switches (the span `p` was computed for).
+pub const SETTLE_SWITCHES: u32 = 3;
+/// After this long without enough switches it is void: nobody was there.
+pub const VOID_AFTER_MS: u64 = 60 * 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Open {
+    pub app: AppId,
+    pub t_ms: u64,
+    switches: u32,
+}
+
+/// The bets that are still open.
+#[derive(Clone, Debug, Default)]
+pub struct Book {
+    open: Vec<Open>,
+}
+
+impl Book {
+    pub fn place(&mut self, app: AppId, t_ms: u64) {
+        if !self.has(app) {
+            self.open.push(Open {
+                app,
+                t_ms,
+                switches: 0,
+            });
+        }
+    }
+
+    pub fn has(&self, app: AppId) -> bool {
+        self.open.iter().any(|o| o.app == app)
+    }
+
+    pub fn cancel(&mut self, app: AppId) {
+        self.open.retain(|o| o.app != app);
+    }
+
+    /// The user switched to `app`. Returns the bets this settles, each with
+    /// whether it was right.
+    pub fn switched(&mut self, app: AppId) -> Vec<(Open, bool)> {
+        let mut done = Vec::new();
+        self.open.retain_mut(|o| {
+            o.switches += 1;
+            let hit = o.app == app;
+            let settled = hit || o.switches >= SETTLE_SWITCHES;
+            if settled {
+                done.push((*o, hit));
+            }
+            !settled
+        });
+        done
+    }
+
+    pub fn drop_void(&mut self, now_ms: u64) {
+        self.open
+            .retain(|o| now_ms.saturating_sub(o.t_ms) < VOID_AFTER_MS);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +143,21 @@ mod tests {
         assert!(b.value() > 0.0);
         b.level = Level::Cold;
         assert!(choose(vec![b], u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn bets_settle_on_use_or_after_enough_switches() {
+        let mut b = Book::default();
+        b.place(1, 0);
+        b.place(2, 0);
+        assert!(b.switched(9).is_empty());
+        let s = b.switched(1);
+        assert_eq!((s.len(), s[0].0.app, s[0].1), (1, 1, true));
+        let s = b.switched(9);
+        assert_eq!((s.len(), s[0].0.app, s[0].1), (1, 2, false));
+        // Time alone never counts as a wrong guess.
+        b.place(3, 0);
+        b.drop_void(VOID_AFTER_MS);
+        assert!(!b.has(3) && b.switched(9).is_empty());
     }
 }

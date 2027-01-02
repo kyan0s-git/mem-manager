@@ -4,7 +4,7 @@ name: Lab
 on:
   workflow_dispatch:
   push:
-    paths: [windows/app/src/lab.rs, windows/app/src/warm.rs, .github/workflows/lab.yml]
+    paths: [windows/app/src/lab.rs, windows/app/src/warm.rs, windows/app/src/proactive.rs, .github/workflows/lab.yml]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        experiment: [swapin, hog]
+        experiment: [engine]
         sysmain: ['off', 'on']
     timeout-minutes: 15
     steps:

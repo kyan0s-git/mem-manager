@@ -175,6 +175,11 @@ impl SysSampler {
             page_size: page,
             total_bytes: total,
             fast_avail_bytes: fast_avail,
+            avail_bytes: if r.has_lists {
+                r.free_zero + r.standby
+            } else {
+                ms.ullAvailPhys
+            },
             cache_bytes: r.standby,
             commit_bytes: r.commit,
             commit_limit: r.commit_limit,

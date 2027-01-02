@@ -49,6 +49,100 @@ pub struct FileProfile {
     pub extents: Vec<Extent>,
 }
 
+/// Adds `more` to `all`, joining entries for the same file.
+pub fn merge(all: &mut Vec<FileProfile>, more: Vec<FileProfile>) {
+    for f in more {
+        match all
+            .iter_mut()
+            .find(|p| p.image == f.image && p.path == f.path)
+        {
+            Some(p) => {
+                p.extents.extend(f.extents);
+                p.extents.sort_unstable_by_key(|e| e.page);
+                p.extents.dedup_by(|b, a| {
+                    let end = a.page + a.pages;
+                    let joins = b.page <= end;
+                    if joins {
+                        a.pages = a.pages.max(b.page + b.pages - a.page);
+                    }
+                    joins
+                });
+            }
+            None => all.push(f),
+        }
+    }
+}
+
+/// Only files on local volumes: a profile must never make us open a network
+/// share, pipe or device.
+fn local_file(path: &str) -> bool {
+    path.strip_prefix("\\Device\\HarddiskVolume")
+        .and_then(|r| r.split_once('\\'))
+        .is_some_and(|(n, rest)| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !rest.contains("..")
+        })
+}
+
+pub fn serialize(files: &[FileProfile]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for f in files {
+        let _ = write!(s, "{}\t{}\t", f.image as u8, f.path);
+        for (i, e) in f.extents.iter().enumerate() {
+            let _ = write!(
+                s,
+                "{}{:x}+{:x}",
+                if i > 0 { "," } else { "" },
+                e.page,
+                e.pages
+            );
+        }
+        s.push('\n');
+    }
+    s
+}
+
+/// Reads a stored profile, ignoring anything malformed and stopping at `max_bytes`.
+pub fn parse(text: &str, max_bytes: u64) -> Vec<FileProfile> {
+    let mut left = max_bytes / PAGE;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut f = line.split('\t');
+        let (Some(image), Some(path), Some(runs)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        if !local_file(path) {
+            continue;
+        }
+        let mut extents = Vec::new();
+        for r in runs.split(',') {
+            let Some((a, b)) = r.split_once('+') else {
+                continue;
+            };
+            let (Ok(page), Ok(pages)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16))
+            else {
+                continue;
+            };
+            if pages == 0 || page.checked_add(pages).is_none() {
+                continue;
+            }
+            if pages as u64 > left {
+                break;
+            }
+            left -= pages as u64;
+            extents.push(Extent { page, pages });
+        }
+        if !extents.is_empty() {
+            out.push(FileProfile {
+                path: path.to_string(),
+                image: image == "1",
+                extents,
+            });
+        }
+    }
+    out
+}
+
 impl FileProfile {
     pub fn bytes(&self) -> u64 {
         self.extents.iter().map(|e| e.pages as u64 * PAGE).sum()
@@ -153,7 +247,7 @@ pub fn capture(pid: u32) -> Vec<FileProfile> {
         }
         let origin = m.AllocationBase as usize;
         if out.last().is_none_or(|l| l.0 != origin) {
-            let Some(path) = mapped_name(h.0, origin) else {
+            let Some(path) = mapped_name(h.0, origin).filter(|p| local_file(p)) else {
                 return true;
             };
             let p = FileProfile {
@@ -273,7 +367,8 @@ pub fn warm_file(p: &FileProfile) -> u64 {
     if ok { bytes } else { 0 }
 }
 
-/// Brings an app's paged-out private memory back (at most `max_bytes` of address space).
+/// Brings an app's paged-out private memory back. Stops after `max_bytes` of
+/// absent pages. Returns the absent bytes asked for (never-touched pages count too).
 pub fn swap_in(pid: u32, max_bytes: u64) -> u64 {
     let Some(h) = open(
         pid,
@@ -283,14 +378,26 @@ pub fn swap_in(pid: u32, max_bytes: u64) -> u64 {
     };
     let mut ranges = Vec::new();
     let mut left = max_bytes;
+    let mut here = Vec::new();
     regions(h.0, |m| {
         if m.Type == MEM_PRIVATE {
-            let n = (m.RegionSize as u64).min(left);
-            ranges.push(WIN32_MEMORY_RANGE_ENTRY {
-                VirtualAddress: m.BaseAddress,
-                NumberOfBytes: n as usize,
-            });
-            left -= n;
+            here.clear();
+            let base = m.BaseAddress as usize;
+            resident(h.0, base, base, m.RegionSize, &mut here);
+            let have: u64 = here.iter().map(|e| e.pages as u64 * PAGE).sum();
+            let absent = (m.RegionSize as u64).saturating_sub(have);
+            if absent > 0 {
+                let n = if absent > left {
+                    (m.RegionSize as u64).min(left)
+                } else {
+                    m.RegionSize as u64
+                };
+                ranges.push(WIN32_MEMORY_RANGE_ENTRY {
+                    VirtualAddress: m.BaseAddress,
+                    NumberOfBytes: n as usize,
+                });
+                left -= absent.min(left);
+            }
         }
         left > 0
     });
@@ -314,6 +421,43 @@ mod tests {
         assert_eq!(
             v,
             [Extent { page: 0, pages: 10 }, Extent { page: 40, pages: 2 }]
+        );
+    }
+
+    #[test]
+    fn profiles_merge_and_survive_a_round_trip() {
+        let f = |e: &[(u32, u32)]| FileProfile {
+            path: r"\Device\HarddiskVolume3\a b.dll".into(),
+            image: true,
+            extents: e
+                .iter()
+                .map(|&(page, pages)| Extent { page, pages })
+                .collect(),
+        };
+        let mut all = vec![f(&[(0, 4), (100, 2)])];
+        merge(&mut all, vec![f(&[(2, 10), (200, 1)])]);
+        assert_eq!(all, [f(&[(0, 12), (100, 2), (200, 1)])]);
+        assert_eq!(parse(&serialize(&all), u64::MAX), all);
+        assert_eq!(parse(&serialize(&all), 12 * PAGE), [f(&[(0, 12)])]);
+    }
+
+    #[test]
+    fn stored_profiles_cannot_name_remote_files() {
+        for p in [
+            r"\Device\Mup\server\share\x.dll",
+            r"\Device\NamedPipe\x",
+            r"\Device\HarddiskVolume3\..\x",
+            r"\Device\HarddiskVolumeX\x",
+            r"C:\x",
+        ] {
+            assert!(parse(&format!("1\t{p}\t0+1\n"), u64::MAX).is_empty(), "{p}");
+        }
+        assert!(
+            parse(
+                "1\nx\ty\tz\n1\t\\Device\\HarddiskVolume1\\a\tffffffff+2,q\n",
+                1 << 30
+            )
+            .is_empty()
         );
     }
 }
