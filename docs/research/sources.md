@@ -29,6 +29,20 @@ community maintains. Treat it as version-dependent.
 | W15 | Wagnardsoft, Intelligent Standby List Cleaner — https://www.wagnardsoft.com/ | Reference tool | Threshold-driven standby purging for games |
 | W16 | DWM_SYSTEMBACKDROP_TYPE docs — https://learn.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type | Primary | Backdrop types need build 22621 or later |
 | W17 | Microsoft "Geometry in Windows 11" — https://learn.microsoft.com/windows/apps/design/signature-experiences/geometry | Primary | 8 px radius for top-level containers and flyouts |
+| W18 | Microsoft Learn, `PrefetchVirtualMemory` — https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory | Primary | Reading scattered pages in one large, concurrent request; works on another process; pages are not added to the working set |
+| W19 | Microsoft Learn, "Troubleshoot cache and memory manager performance issues" — https://learn.microsoft.com/windows-server/administration/performance-tuning/subsystem/cache-memory-management/troubleshoot | Primary | Available memory, not free memory, is the health signal |
+| W20 | Chromium change removing working-set trimming — https://chromium.googlesource.com/chromium/src/+/c5ebaaecf4b86ade4957c1870f9e698f6a349c3c | Primary | A browser vendor measured trimming as a net loss |
+
+## Proactive memory management
+
+| Tag | Source | Used for |
+|---|---|---|
+| P1 | Meta, "Transparent memory offloading" (2022) — https://engineering.fb.com/2022/06/20/data-infrastructure/transparent-memory-offloading-more-memory-at-a-fraction-of-the-cost-and-power/ | Judging every reclaim by the stall it causes afterwards |
+| P2 | Linux, DAMON-based reclamation — https://docs.kernel.org/admin-guide/mm/damon/reclaim.html | Proactive reclaim of cold memory under a budget and watermarks |
+| P3 | Yang et al., "FIFO queues are all you need for cache eviction" (S3-FIFO), SOSP 2023 — https://www.cs.cmu.edu/~rvinayak/papers/s3-fifo-sosp-2023-fifo-queues-are-all-you-need-for-cache-eviction.pdf | Keeping one-time reads from pushing out useful cache |
+| P4 | Yan et al., "Fast app launching for mobile devices using predictive user context" (FALCON), MobiSys 2012 — https://people.cs.umass.edu/~dganesan/papers/MobiSys12-Falcon.pdf | Predicting and preloading the next app, with a cost-benefit test |
+| P5 | HotSpot, `tieredThresholdPolicy.cpp` — https://android.googlesource.com/platform/libcore/+/6689de7e995/src/hotspot/share/runtime/tieredThresholdPolicy.cpp | Counters with decay, and thresholds scaled by load |
+| P6 | Microsoft, "How tiered compilation works in OpenJDK" — https://devblogs.microsoft.com/java/how-tiered-compilation-works-in-openjdk/ | Tiers and deoptimisation |
 
 ## macOS / XNU
 

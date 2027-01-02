@@ -22,6 +22,7 @@ Sample {
   t_ms,
   total_bytes,                 // physical RAM
   fast_avail_bytes,            // Win: free + zero + standby[prio 0]      mac: free (incl. speculative)
+  avail_bytes,                 // Win: free + zero + standby (all prios)   mac: 0 (unused)
   cache_bytes,                 // Win: standby (all prios)                 mac: external + purgeable
   commit_bytes, commit_limit,  // Win only (mac: 0, 0)
   churn_pages_cum,             // Win: Σ RepurposedPagesByPriority[5..7]   mac: decompressions (cumulative)
@@ -41,13 +42,13 @@ enough to be pressured.
 **Windows:**
 
 ```
-F_target   = profile.free_target_frac × total_bytes            (see §6)
-phys       = clamp01((F_target − fast_avail) / F_target)
+target     = 3 × profile.free_target_frac × total_bytes        (see §6)
+phys       = clamp01((target − avail) / target)                  // cache counts as available
 commit     = clamp01((commit/commit_limit − 0.70) / 0.25)       // 0 at 70%, 1 at 95%
 churn_rate = Δchurn_pages / Δt × page_size / total_bytes         // fraction of RAM repurposed per second
-short      = clamp01((2·F_target − fast_avail) / F_target)       // 1 at/below target, 0 at 2× target
+short      = clamp01((2·target − avail) / target)                // 1 at/below target, 0 at 2× target
 churn      = clamp01(churn_rate / 0.002) × short                  // 0.2% of RAM/s of high-prio repurpose ⇒ 1,
-                                                                  // counted only while fast memory is short
+                                                                  // counted only while available memory is short
 P = max(phys, commit, churn)
 driver     = argmax(phys, commit, churn)                          // shown to the user; RAM actions don't run
                                                                   // when commit is the driver (they never lower it)
@@ -132,8 +133,8 @@ LedgerEntry { t_ms, action_id, state, fast_avail_before, fast_avail_after,
 The penalty multiplies the cooldown, and **also raises the action's entry threshold**: it
 requires `S ≥ enter(min_state) + 0.05 × log2(penalty)`.
 
-This is the closed loop that keeps "aggressive" honest. If purging standby keeps causing disk
-reads, the engine purges less often, on its own.
+This is the closed loop that keeps "aggressive" honest. If an action keeps causing disk reads, the
+engine runs it less often, on its own.
 
 ## 6. Profiles (the user's RAM-vs-cache slider)
 
@@ -141,7 +142,7 @@ reads, the engine purges less often, on its own.
 |---|---|---|---|
 | Windows `free_target_frac` | 0.03 | 0.06 | 0.10 |
 | Minimum tier allowed automatically | 1–2 | 1–4 | 1–5 |
-| Standby full-purge bucket (capacity / refill per h) | 1 / 1 | 2 / 4 | 4 / 12 |
+| Windows free reserve (5% of RAM, max 1 GiB) | — | game mode | always |
 | Selective trim candidates idle for ≥ | 30 min | 10 min | 3 min |
 | macOS Nudge automatic? | never | never | at High, max 1 per 30 min (helper required) |
 | Leak slope threshold | 200 MiB/h | 100 MiB/h | 50 MiB/h |

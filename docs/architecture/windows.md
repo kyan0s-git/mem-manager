@@ -44,6 +44,9 @@
 | **UI** | Message loop, tray icon, popup and settings rendering, notifications | Window messages only |
 | **Worker** | Sampling, policy engine, actions, leak detector | `MsgWaitForMultipleObjectsEx` / `WaitForMultipleObjects` on: waitable timer, `LowMemoryCondition`, `HighCommitCondition`, a UI→worker command event |
 
+A third, short-lived **helper** thread exists only while the proactive engine captures a profile or
+reads the disk.
+
 The worker publishes a **snapshot** to the UI thread: a small `Copy` struct behind a seqlock,
 followed by `PostMessage(WM_APP_SNAPSHOT)`. The UI thread never blocks on the worker. Two threads
 keep long NT calls (process enumeration, a purge that takes 100+ ms) from stalling the tray.
@@ -63,6 +66,9 @@ windows/
     src/privilege.rs         elevation check, AdjustTokenPrivileges
     src/sysmem.rs            system sampler → core Sample (lists, commit, faults, pools)
     src/procs.rs             process table, idle tracking, bounded leak histories, trim candidates
+    src/proactive.rs         learns apps, plans and runs preparation (proactive-engine.md)
+    src/warm.rs              page profiles and prefetching
+    src/lab.rs               controlled experiments behind the benchmarks (--lab)
     src/winactions.rs        tier executors, memory-priority table, audio/foreground/game/idle probes
     src/worker.rs            engine + worker thread (events, waitable timer, scheduler, ledger, notices)
     src/shared.rs            Snapshot / Command / Notice exchanged between threads
@@ -85,7 +91,7 @@ each action adds.
 |---|---|---|---|---|---|
 | 1 | **Deprioritise idle background processes** (`ProcessMemoryPriority = LOW (2)`, or `VERY_LOW (1)` at High) | Elevated | Process idle for ≥ N min (no CPU-time delta, not foreground, no audio session, not excluded, not a system-critical image) | 60 s | ∞ (cheap and reversible) |
 | 2 | **Purge priority-0 standby** | Elevated | `standby[0] ≥ 256 MiB` | 30 s | 10 / 60 per h |
-| 3 | **Purge all standby** | High | `fast_avail < F_target` after tier 2 **and** (Σ repurpose rate over priorities 0–2 ≥ 0.05% of RAM/s **or** game mode) | 120 s | 2 / 4 per h |
+| 3 | **Free reserve** (5% of RAM, max 1 GiB, taken from the least useful cache) | Normal | Game mode or Aggressive; `free+zero` under half the reserve; standby and commit headroom ≥ 3× the reserve | 20 s | 30 / 180 per h |
 | 4a | **Selective trim** (`EmptyWorkingSet` on up to 5 candidates) | High | Physical (not commit) pressure; candidates from §5 | 120 s | 6 / 12 per h |
 | 4b | **Flush modified list** | High | `modified ≥ 5%` of RAM | 300 s | 2 / 4 per h |
 | 5 | **Combine pages** | Normal + idle | User idle ≥ 5 min, on AC, last run ≥ 1 h | 3600 s | 1 / 1 per h |
@@ -98,8 +104,10 @@ each action adds.
 - **Game mode.** `SHQueryUserNotificationState() == QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY`
   with a fullscreen foreground window. While it is on:
   - Tiers 1 and 4 are suspended. Never trim anything while the user is gaming.
-  - Tier 3 uses an ISLC-style predicate: `free+zero < max(1 GiB, 6% RAM)` and
-    `standby ≥ 1 GiB`, with a 20 s cooldown.
+  - Tier 3 keeps the free reserve topped up. The rest of the cache stays.
+  - The proactive engine prepares nothing.
+- **Ahead of pressure.** When the [forecast](proactive-engine.md#4-forecast) says memory will get
+  tight within two minutes, tiers 1 and 2 may run while the state is still Normal.
 
 ## 4. Capability probing
 
@@ -107,8 +115,8 @@ At startup, and after resume from sleep, the app probes once and caches the resu
 
 | Capability | Probe | When missing |
 |---|---|---|
-| `mem_list_query` | Query class 80 | Fall back to `GetPerformanceInfo` (no per-priority data, so tier 3 uses only free-memory conditions) |
-| `mem_list_cmd` | `SeProfileSingleProcessPrivilege` enabled | Tiers 2, 3, 4b and 5-combine are disabled; UI shows "Limited" |
+| `mem_list_query` | Query class 80 | Fall back to `GetPerformanceInfo` (no per-priority data, so tier 3 is off) |
+| `mem_list_cmd` | `SeProfileSingleProcessPrivilege` enabled | Tiers 2, 4b and 5-combine are disabled; UI shows "Limited" |
 | `file_cache` | `SeIncreaseQuotaPrivilege` enabled | The file-cache cap and Deep clean step are disabled |
 | `combine` | First call returns `STATUS_INVALID_INFO_CLASS` | Disabled |
 | `pool_tags` | Query `SystemPoolTagInformation` | Pool attribution disabled (totals still shown) |
@@ -127,6 +135,9 @@ A process is a candidate only if **all** of the following hold:
   `explorer`, the shell host processes, and ourselves.
 - It is not on the user's exclusion list (by image name or path).
 - It can be opened with `PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION`.
+
+- It is unlikely (< 35%) to be used soon, and did not take its memory straight back after a recent
+  trim ([proactive-engine.md §6](proactive-engine.md#6-trims-are-bets-too)).
 
 **Ranking.** `score = working_set × idle_minutes^0.5`; we trim the top 5.
 

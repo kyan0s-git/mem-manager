@@ -1,10 +1,9 @@
 name: Lab
 
 # Measures each proactive intervention against stock Windows on a real machine.
+# Started by hand from the Actions page; takes up to 15 minutes per experiment.
 on:
   workflow_dispatch:
-  push:
-    paths: [windows/app/src/lab.rs, windows/app/src/warm.rs, windows/app/src/proactive.rs, .github/workflows/lab.yml]
 
 permissions:
   contents: read
@@ -15,9 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        experiment: [engine]
+        experiment: [engine, launch, swapin, burst, scan, hog]
         sysmain: ['off', 'on']
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

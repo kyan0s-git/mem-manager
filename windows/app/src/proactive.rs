@@ -28,6 +28,7 @@ const MAX_PROFILE: u64 = 400 * MIB;
 const PLAN_EVERY_MS: u64 = 5 * 60_000;
 /// An app found to be in memory already is not looked at again for this long.
 const RECHECK_MS: u64 = 20 * 60_000;
+const RETRY_MS: u64 = 5_000;
 const SAVE_EVERY_MS: u64 = 10 * 60_000;
 /// Less missing memory than this is not worth fetching ahead.
 const MIN_ABSENT: u64 = 64 * MIB;
@@ -436,8 +437,11 @@ impl Proactive {
         }
         self.book.drop_void(now);
         if now >= self.next_plan_ms {
-            self.next_plan_ms = now + PLAN_EVERY_MS;
-            self.plan(c, now);
+            let ready = c.calm && self.helper.idle() && c.r.hard_fault_rate <= DISK_BUSY;
+            self.next_plan_ms = now + if ready { PLAN_EVERY_MS } else { RETRY_MS };
+            if ready {
+                self.plan(c, now);
+            }
         }
         if self.dirty && now.saturating_sub(self.last_save_ms) >= SAVE_EVERY_MS {
             self.save(now);
@@ -486,9 +490,6 @@ impl Proactive {
     }
 
     fn plan(&mut self, c: &Ctx, now: u64) {
-        if !c.calm || !self.helper.idle() || c.r.hard_fault_rate > DISK_BUSY {
-            return;
-        }
         self.resident
             .retain(|_, t| now.saturating_sub(*t) < RECHECK_MS);
         let clock = clock();
@@ -540,7 +541,8 @@ impl Proactive {
                 Level::Hot => wa::MEMORY_PRIORITY_NORMAL,
                 _ => wa::MEMORY_PRIORITY_MEDIUM,
             };
-            let pct = chance.get(&b.app).copied().unwrap_or(0.0) * 100.0;
+            // A few days of habits never make anything certain.
+            let pct = (chance.get(&b.app).copied().unwrap_or(0.0) * 100.0).min(95.0);
             let why = if self.current.is_empty() {
                 format!("You often use it at this time of day ({pct:.0}% likely next)")
             } else {

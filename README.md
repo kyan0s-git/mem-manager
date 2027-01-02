@@ -6,7 +6,7 @@ Two native memory managers, one per OS, built on the same measured policy engine
 
 | | **Windows** | **macOS** |
 |---|---|---|
-| Philosophy | **Rigorous and assertive.** NT exposes powerful levers and apps rarely cooperate, so MemManager shapes the page lists ahead of demand. | **Complementary.** XNU's VM already cooperates (pressure levels, purgeable memory, compressor), so MemManager adds visibility, leak detection and gentle nudges. |
+| Philosophy | **Rigorous and assertive.** NT exposes powerful levers and apps rarely cooperate, so MemManager learns what you use and has it in memory ahead of time. | **Complementary.** XNU's VM already cooperates (pressure levels, purgeable memory, compressor), so MemManager adds visibility, leak detection and gentle nudges. |
 | Stack | Rust, raw Win32, Direct2D/DirectWrite. A single elevated process started by a logon task. | Swift, AppKit, and SwiftUI for Settings only. An unprivileged app plus an optional root helper. |
 | Own footprint | About 2.6–2.9 MB private bytes, measured in CI (budget ≤ 4 MB). The exe is about 650 KB, with the benchmark built in. | About 6 MB phys_footprint in the headless engine, measured in CI (budget ≤ 15 MB). |
 | Status UI | Dynamic tray icon (ring, bar or number) and a Fluent flyout with optional acrylic | Dynamic menu bar item (ring, bar, percent, graph or dot) and a popover |
@@ -42,16 +42,26 @@ Two native memory managers, one per OS, built on the same measured policy engine
   - Installs in place and restarts with your settings; no re-downloading.
 
 ### Windows
+- **Learns and prepares.** It learns which apps you use, in what order and when, and reads the exact
+  parts they need into spare memory before you open them. If you return to an app that was moved to
+  the page file, its memory is fetched in bulk. Each guess is checked, and wrong ones make it more
+  careful ([how it works](docs/architecture/proactive-engine.md),
+  [what it gains](docs/benchmarks.md#proactive-experiments-windows)). What it learns stays on your
+  PC, and one switch turns it off and deletes it.
+- **Looks ahead.** When memory is heading for trouble it takes the two free steps (tiers 1 and 2)
+  before it gets there.
 - **Tier 1:** lowers the memory priority of idle background apps, so their pages are recycled
   first.
 - **Tier 2:** clears the *priority-0 standby* cache, which Windows was about to discard anyway.
-- **Tier 3:** clears the full standby cache, only when free memory is low **and** Windows is
-  already cannibalising its cache.
+- **Tier 3** (game mode and the Aggressive profile): keeps a small reserve of completely free memory,
+  taken from the least useful cache. It no longer clears the whole cache: that was
+  [measured to cost more than it gains](docs/architecture/proactive-engine.md#7-what-was-removed-and-why).
 - **Tier 4:** under physical pressure, trims idle apps that are not in the foreground and not
   playing audio, and writes out a large modified list.
 - **Tier 5** (Aggressive profile, when the machine is idle and on AC): combines duplicate pages
   and caps a bloated file cache.
-- **Game mode:** keeps standby clear while a full-screen game runs, and never trims apps then.
+- **Game mode:** keeps that reserve ready while a full-screen game runs, and never trims or prepares
+  apps then.
 - **Leaks:** notifications for leaking or runaway apps, a commit-limit warning, and
   kernel-pool-leak attribution by pool tag.
 - **Manual "Deep clean":** empties every working set and cache at once. It asks for confirmation
@@ -143,6 +153,7 @@ Every CI run on the branch uploads the same packages (version `0.0.0`) under **A
 
 ### Architecture
 - [Policy engine (shared spec)](docs/architecture/policy-engine.md)
+- [Proactive engine (Windows)](docs/architecture/proactive-engine.md)
 - [Windows architecture](docs/architecture/windows.md)
 - [macOS architecture](docs/architecture/macos.md)
 - [UI design](docs/architecture/ui-design.md)
@@ -189,5 +200,7 @@ sudo .build/release/MemManager --bench --out=bench.json   # measured-reduction b
 ```bat
 :: Windows benchmark and installer (elevated prompt; Inno Setup 6)
 windows\target\release\memmanager.exe --bench --out=bench.json
+:: The experiments behind the proactive engine (elevated; empties the cache, close your work first)
+windows\target\release\memmanager.exe --lab=launch,swapin --out=lab.json
 iscc /DAppVersion=0.1.0 /DX64Exe=..\target\release\memmanager.exe windows\installer\MemManager.iss
 ```

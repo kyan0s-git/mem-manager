@@ -10,6 +10,7 @@ use crate::palette::Rgba;
 use crate::privilege;
 use crate::shared::Shared;
 use crate::util::{json_str, now_ms};
+use crate::warm;
 use crate::winactions::{self as wa, ids};
 use crate::worker::{Engine, self_memory};
 use memmanager_core::state::PressureState;
@@ -97,6 +98,20 @@ pub fn run(seconds: u64, out: Option<String>) -> i32 {
         if !wa::set_memory_priority(me, wa::MEMORY_PRIORITY_LOW) {
             failures.push("SetProcessInformation(ProcessMemoryPriority) failed".into());
         }
+    }
+
+    // 2b. Page profiles: capture our own, store it, read it back, prefetch it.
+    let own = warm::capture(std::process::id());
+    let bytes: u64 = own.iter().map(|f| f.bytes()).sum();
+    let again = warm::parse(&warm::serialize(&own), u64::MAX);
+    let warmed: u64 = again.iter().map(warm::warm_file).sum();
+    if bytes == 0 || again != own || warmed == 0 {
+        failures.push(format!(
+            "page profile: {bytes} captured, {warmed} prefetched"
+        ));
+    }
+    if !wa::make_reserve(64 << 20) {
+        failures.push("free reserve could not be made".into());
     }
 
     // 3. Icon rasterizer for every style and state.
