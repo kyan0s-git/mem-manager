@@ -120,15 +120,35 @@ jobs:
           if-no-files-found: ignore
 
   setup:
-    name: Windows setup and upgrade scripts
+    name: Windows setup and upgrade scripts (${{ matrix.drive }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # exFAT, common on external drives, can't store file dates before 1980.
+        drive: [NTFS, exFAT]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      - name: Put the source folder on its own drive
+        shell: powershell
+        run: |
+          $to = (Get-Location).Path
+          if ('${{ matrix.drive }}' -eq 'exFAT') {
+            @('create vdisk file="C:\drive.vhdx" maximum=6000 type=expandable', 'select vdisk file="C:\drive.vhdx"', 'attach vdisk',
+              'create partition primary', 'format fs=exfat quick', 'assign letter=M') | Set-Content disk.txt -Encoding Ascii
+            diskpart /s disk.txt
+            Remove-Item disk.txt
+            Copy-Item -Recurse -Force $to M:\mem-manager
+            $to = 'M:\mem-manager'
+            git config --global --add safe.directory '*'
+          }
+          "SRC=$to" >> $env:GITHUB_ENV
       - name: Upgrade from the previous commit (or plain setup in a pull request)
         shell: powershell
         run: |
+          Set-Location $env:SRC
           if ($env:GITHUB_EVENT_NAME -eq 'push') {
             git reset --quiet --hard HEAD~1
             powershell -ExecutionPolicy Bypass -File upgrade.ps1
@@ -139,9 +159,10 @@ jobs:
       - name: The program is installed and the build files are gone
         shell: powershell
         run: |
+          Set-Location $env:SRC
           $exe = "$env:ProgramFiles\MemManager\memmanager.exe"
           if (-not (Test-Path $exe)) { throw 'not installed' }
-          foreach ($d in 'windows\target', '.setup') { if (Test-Path $d) { throw "$d was left behind" } }
+          foreach ($d in 'windows\target', '.setup', "$env:LOCALAPPDATA\MemManager-setup") { if (Test-Path $d) { throw "$d was left behind" } }
           if ($env:GITHUB_EVENT_NAME -eq 'push') {
             $said = powershell -ExecutionPolicy Bypass -File upgrade.ps1 -Check
             if ("$said" -notmatch 'up to date') { throw "upgrade says: $said" }

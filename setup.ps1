@@ -4,7 +4,7 @@
 #
 # The build uses windows\target\. It is deleted only after the new program has passed its
 # self-test. If anything fails it stays, so a second try is quick. Rust is used if you have it. If
-# not, a temporary copy is downloaded into .setup\. Your settings are not touched.
+# not, a temporary copy is downloaded. Your settings are not touched.
 # MemManager goes into Program Files and starts with every login, so Windows asks for permission.
 param([switch]$Keep)
 $ErrorActionPreference = 'Stop'
@@ -17,7 +17,9 @@ trap { Die $_ }
 if ($env:OS -ne 'Windows_NT') { Die 'this script is for Windows. On Mac and Linux use: sh setup.sh' }
 Set-Location -LiteralPath $PSScriptRoot
 if (-not (Test-Path 'windows\Cargo.toml')) { Die 'run this from the MemManager source folder' }
-$work = Join-Path $PSScriptRoot '.setup' # everything this script downloads
+# Everything this script downloads. Not in this folder: it may be on an exFAT drive, which can't
+# store the 1970 dates that some downloaded libraries have.
+$work = Join-Path $env:LOCALAPPDATA 'MemManager-setup'
 New-Item -ItemType Directory -Force $work | Out-Null
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $version = [regex]::Match((Get-Content windows\Cargo.toml -Raw), '(?m)^version = "(.+)"').Groups[1].Value
@@ -72,6 +74,9 @@ if (-not $run.WaitForExit(60000)) { Stop-Process -InputObject $run -Force; Die '
 if ($run.ExitCode) { Die 'the self-test failed. An older version, if any, is unchanged' }
 
 # --- Install and clean up -----------------------------------------------------------------
+# An administrator may not see this drive (network drives are per login), so hand over a copy.
+$copy = Join-Path $work 'memmanager.exe'
+Copy-Item -LiteralPath $built $copy -Force
 Step 'Installing (Windows asks for permission)'
 # The startup task is set up the first time. Later its presence or absence is your choice and stays.
 $admin = @'
@@ -88,7 +93,7 @@ $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Enviro
 $link.TargetPath = $exe
 if (-not (Test-Path -LiteralPath (Join-Path (Split-Path $link.FullName) 'MemManager\MemManager.lnk'))) { $link.Save() }
 '@
-$admin = "`$exe = '$($exe.Replace("'", "''"))'`n`$built = '$($built.Replace("'", "''"))'`n$admin"
+$admin = "`$exe = '$($exe.Replace("'", "''"))'`n`$built = '$($copy.Replace("'", "''"))'`n$admin"
 $code = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($admin))
 Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "-NoProfile -EncodedCommand $code"
 if (-not (Test-Path -LiteralPath $exe) -or (Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) { Die "the copy at $exe is not complete. Run this again to retry (it will be quick)" }
@@ -97,7 +102,7 @@ if ($Keep) {
   Step 'Keeping the build files'
 } else {
   Step 'Removing the build files and downloads'
-  $old = @($work, 'windows\target') | Where-Object { Test-Path -LiteralPath $_ }
+  $old = @($work, 'windows\target', '.setup') | Where-Object { Test-Path -LiteralPath $_ }
   $size = (Get-ChildItem -LiteralPath $old -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
   try {
     foreach ($o in $old) { Remove-Item -LiteralPath $o -Recurse -Force }
