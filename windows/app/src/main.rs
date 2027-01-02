@@ -14,6 +14,8 @@ mod app;
 #[cfg(windows)]
 mod bench;
 #[cfg(windows)]
+mod lab;
+#[cfg(windows)]
 mod nt;
 #[cfg(windows)]
 mod pool;
@@ -37,6 +39,8 @@ mod ui;
 mod updater;
 #[cfg(windows)]
 mod util;
+#[cfg(windows)]
+mod warm;
 #[cfg(windows)]
 mod winactions;
 #[cfg(windows)]
@@ -73,6 +77,18 @@ fn main() {
             .iter()
             .find_map(|a| a.strip_prefix("--out=").map(str::to_string));
         std::process::exit(bench::run(out));
+    }
+    if has("--lab-child") {
+        std::process::exit(lab::child());
+    }
+    if let Some(a) = args
+        .iter()
+        .find(|a| *a == "--lab" || a.starts_with("--lab="))
+    {
+        let out = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--out=").map(str::to_string));
+        std::process::exit(lab::run(a.strip_prefix("--lab=").unwrap_or(""), out));
     }
     if has("--check-update") {
         let pretend = args

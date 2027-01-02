@@ -24,10 +24,11 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, OpenProcess,
+    GetCurrentProcess, GetCurrentThread, MEMORY_PRIORITY_INFORMATION, OpenProcess,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     PROCESS_SET_QUOTA, ProcessMemoryPriority, ProcessPowerThrottling, SetProcessInformation,
+    SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
@@ -196,6 +197,43 @@ pub fn cap_working_set(pid: u32, max_bytes: Option<usize>) -> bool {
     };
     unsafe {
         SetProcessWorkingSetSizeEx(h.0, min, max, SETPROCESSWORKINGSETSIZEEX_FLAGS(flags)).is_ok()
+    }
+}
+
+/// Guarantees a process at least `bytes` of resident memory. `None` lifts it.
+pub fn set_ws_floor(pid: u32, bytes: Option<usize>) -> bool {
+    const MIN_ENABLE: u32 = 0x1;
+    const MIN_DISABLE: u32 = 0x2;
+    const MAX_DISABLE: u32 = 0x8;
+    let Ok(h) = (unsafe {
+        OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }) else {
+        return false;
+    };
+    let h = OwnedHandle(h);
+    let (min, max, flags) = match bytes {
+        Some(b) => (b, b + (64 << 20), MIN_ENABLE | MAX_DISABLE),
+        // The Windows defaults: 50 and 345 pages, both soft.
+        None => (50 * 4096, 345 * 4096, MIN_DISABLE | MAX_DISABLE),
+    };
+    unsafe {
+        SetProcessWorkingSetSizeEx(h.0, min, max, SETPROCESSWORKINGSETSIZEEX_FLAGS(flags)).is_ok()
+    }
+}
+
+/// Runs `f` with this thread in background mode (lowest disk and memory priority).
+pub fn background(f: impl FnOnce()) {
+    unsafe {
+        let me = GetCurrentThread();
+        let on = SetThreadPriority(me, THREAD_MODE_BACKGROUND_BEGIN).is_ok();
+        f();
+        if on {
+            let _ = SetThreadPriority(me, THREAD_MODE_BACKGROUND_END);
+        }
     }
 }
 

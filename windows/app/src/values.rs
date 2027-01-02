@@ -324,7 +324,7 @@ pub fn now_line(
 /// Horizontal position (0 = left, 1 = now) of an event `age_ms` ago on a
 /// graph spanning `window_ms`; `None` if it is off the graph.
 pub fn marker_pos(age_ms: u64, window_ms: u64) -> Option<f32> {
-    (window_ms > 0 && age_ms <= window_ms).then(|| 1.0 - age_ms as f32 / window_ms as f32)
+    (window_ms > 0 && age_ms <= window_ms).then_some(1.0 - age_ms as f32 / window_ms as f32)
 }
 
 /// Explainer page linked from the dashboard.
