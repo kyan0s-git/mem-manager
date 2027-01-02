@@ -238,20 +238,38 @@ impl Lab {
         app.run("alloc 1024");
         let warm = app.run("touch");
         for rep in 0..3 {
-            for arm in ["stock", "swapin"] {
+            for (arm, purged) in [
+                ("disk/stock", true),
+                ("disk/ahead", true),
+                ("disk/race", true),
+                ("trimmed/stock", false),
+                ("trimmed/ahead", false),
+            ] {
                 wa::trim(app.pid());
-                nap(300);
-                purge();
-                purge();
-                let pf = Instant::now();
-                let got = if arm == "swapin" {
-                    warm::swap_in(app.pid(), 4 * GIB)
-                } else {
-                    0
-                };
-                let prefetch = pf.elapsed().as_secs_f64() * 1000.0;
+                nap(if purged { 300 } else { 3000 });
+                if purged {
+                    purge();
+                    purge();
+                }
                 let l = lists();
-                let back = app.run("touch");
+                let pid = app.pid();
+                let pull = move || {
+                    let t = Instant::now();
+                    let got = warm::swap_in(pid, 4 * GIB);
+                    (t.elapsed().as_secs_f64() * 1000.0, got)
+                };
+                let ((prefetch, got), back) = if arm.ends_with("ahead") {
+                    let r = pull();
+                    (r, app.run("touch"))
+                } else if arm.ends_with("race") {
+                    std::thread::scope(|sc| {
+                        let t = sc.spawn(pull);
+                        let back = app.run("touch");
+                        (t.join().unwrap_or((-1.0, 0)), back)
+                    })
+                } else {
+                    ((0.0, 0), app.run("touch"))
+                };
                 self.note(
                     "swapin",
                     arm,
@@ -473,9 +491,8 @@ impl Lab {
                     }
                     _ => {}
                 }
-                let n = available() / MIB + 1024;
+                let n = available() / MIB + 512;
                 let took = hog.run(&format!("alloc {n}"));
-                hog.run("touch");
                 nap(1000);
                 let l = lists();
                 let back = app.run("touch");

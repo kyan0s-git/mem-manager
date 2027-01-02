@@ -225,6 +225,7 @@ pub fn set_ws_floor(pid: u32, bytes: Option<usize>) -> bool {
     }
 }
 
+#[allow(dead_code)]
 /// Runs `f` with this thread in background mode (lowest disk and memory priority).
 pub fn background(f: impl FnOnce()) {
     unsafe {
